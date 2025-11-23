@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <title>Real-time Voice Chat with OpenAI</title>
+</head>
+
+<body>
+    <h1>Real-time Voice Chat with OpenAI</h1>
+    <button id="startBtn">Call</button>
+    <button id="stopBtn" disabled>End Call</button>
+    <div>
+        <strong>Transcript:</strong>
+        <pre id="transcript"></pre>
+    </div>
+    <div>
+        <strong>Chat Response:</strong>
+        <pre id="chatResponse"></pre>
+    </div>
+
+    <script>
+        const startBtn = document.getElementById("startBtn");
+        const stopBtn = document.getElementById("stopBtn");
+        const transcriptEl = document.getElementById("transcript");
+        const chatResponseEl = document.getElementById("chatResponse");
+
+        let mediaRecorder;
+        let audioContext;
+        let source;
+        let scriptNode;
+        let ws;
+
+        function floatTo16BitPCM(input) {
+            const output = new Int16Array(input.length);
+            for (let i = 0; i < input.length; i++) {
+                let s = Math.max(-1, Math.min(1, input[i]));
+                output[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+            }
+            return output.buffer;
+        }
+
+        async function start() {
+            transcriptEl.textContent = "";
+            chatResponseEl.textContent = "";
+
+            ws = new WebSocket("ws://localhost:5500/ws/voice-chat");
+
+            let currentTranscriptDiv = null;
+            let currentResponseDiv = null;
+            
+            // Output
+            ws.onmessage = (event) => {
+                if (typeof event.data === "string") {
+                    const msg = JSON.parse(event.data);
+                    if (msg.type === "transcript_delta") {
+                        if (!currentTranscriptDiv) {
+                            currentTranscriptDiv = document.createElement("div");
+                            transcriptEl.appendChild(currentTranscriptDiv);
+                        }
+                        currentTranscriptDiv.textContent = msg.text;
+                    } else if (msg.type === "transcript_complete") {
+                        if (currentTranscriptDiv) {
+                            const hr = document.createElement("hr");
+                            transcriptEl.appendChild(hr);
+                            currentTranscriptDiv = null; // Reset for next transcript
+                        }
+                    } else if (msg.type === "response_delta") {
+                        if (!currentResponseDiv) {
+                            currentResponseDiv = document.createElement("div");
+                            chatResponseEl.appendChild(currentResponseDiv);
+                        }
+                        currentResponseDiv.textContent = msg.text;
+                    } else if (msg.type === "response_done") {
+                        if (currentResponseDiv) {
+                            const hr = document.createElement("hr");
+                            chatResponseEl.appendChild(hr);
+                            currentResponseDiv = null; // Reset for next response
+                        }
+                    } else if (msg.type === "audio_delta") {
+                        playRawPCMBase64(msg.audio);
+                    }
+                }
+            };
+
+            ws.onopen = () => {
+                startBtn.disabled = true;
+                stopBtn.disabled = false;
+                startRecording();
+            };
+
+            ws.onclose = () => {
+                startBtn.disabled = false;
+                stopBtn.disabled = true;
+                stopRecording();
+            };
+        }
+
+        function startRecording() {
+            audioContext = new AudioContext({ sampleRate: 24000 });
+            navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
+                source = audioContext.createMediaStreamSource(stream);
+                scriptNode = audioContext.createScriptProcessor(1024, 1, 1);
+
+                source.connect(scriptNode);
+                scriptNode.connect(audioContext.destination);
+
+                scriptNode.onaudioprocess = (event) => {
+                    if (ws.readyState === WebSocket.OPEN) {
+                        const inputData = event.inputBuffer.getChannelData(0);
+                        const pcmBuffer = floatTo16BitPCM(inputData);
+                        ws.send(pcmBuffer);
+                    }
+                };
+            });
+        }
+
+        function stopRecording() {
+            if (scriptNode) {
+                scriptNode.disconnect();
+                scriptNode.onaudioprocess = null;
+            }
+            if (source) source.disconnect();
+            if (audioContext) audioContext.close();
+        }
+
+        // Audio playback queue to handle streaming TTS chunks
+        const playQueue = [];
+        let isPlaying = false;
+
+        async function playRawPCMBase64(base64Audio) {
+            if (!audioContext) {
+                audioContext = new AudioContext();
+            }
+
+            const binaryString = atob(base64Audio);
+            const len = binaryString.length;
+            const buffer = new ArrayBuffer(len);
+            const view = new DataView(buffer);
+
+            for (let i = 0; i < len; i++) {
+                view.setUint8(i, binaryString.charCodeAt(i));
+            }
+
+            const sampleRate = 24000; // match your backend sample rate
+            const numSamples = len / 2; // assuming 16-bit PCM (2 bytes per sample)
+            const audioBuffer = audioContext.createBuffer(1, numSamples, sampleRate);
+            const channelData = audioBuffer.getChannelData(0);
+
+            for (let i = 0; i < numSamples; i++) {
+                const sample = view.getInt16(i * 2, true);
+                channelData[i] = sample / 0x7FFF; // Convert to float [-1, 1]
+            }
+
+            // Push the buffer to the queue
+            playQueue.push(audioBuffer);
+
+            // If nothing is playing, start the playback
+            if (!isPlaying) {
+                isPlaying = true;
+                await playAudioQueue();
+            }
+        }
+
+        async function playAudioQueue() {
+            while (playQueue.length > 0) {
+                const audioBuffer = playQueue.shift(); // Get the next chunk
+
+                // Create and start a new source node for this chunk
+                const source = audioContext.createBufferSource();
+                source.buffer = audioBuffer;
+                source.connect(audioContext.destination);
+
+                // Schedule the source node to play immediately
+                source.start();
+
+                // Wait until the current chunk is done playing before starting the next one
+                await new Promise((resolve) => {
+                    source.onended = resolve; // Resolve once the chunk has finished
+                });
+            }
+
+            isPlaying = false;
+        }
+
+        startBtn.onclick = start;
+        stopBtn.onclick = () => {
+            ws.close();
+            stopRecording();
+        };
+    </script>
+</body>
+
+</html>
